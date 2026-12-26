@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Power Compare</title>
+<style>
+  body{font:15px system-ui,sans-serif;margin:0;padding:16px;background:#111;color:#eee}
+  button,select{font:inherit;padding:9px 14px;margin:0 6px 6px 0;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+  button:disabled{opacity:.4}
+  #cards{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+  .card{border:1px solid #333;border-top:4px solid;border-radius:8px;padding:10px;min-width:150px}
+  .card b{font-size:34px;display:block}
+  .card input{background:none;border:0;border-bottom:1px solid #444;color:#eee;font:inherit;width:140px}
+  canvas{width:100%;height:320px;background:#181818;border-radius:8px}
+  table{border-collapse:collapse;width:100%;margin-top:12px}
+  td,th{padding:6px;border-bottom:1px solid #333;text-align:right}
+  td:first-child,th:first-child{text-align:left}
+  #msg{color:#fb4;min-height:1.4em}
+</style>
+</head>
+<body>
+<h2>Power Compare</h2>
+<button id="add">+ Add power source</button>
+<button id="demo">Demo</button>
+<button id="rec" disabled>Record</button>
+<button id="lap" disabled>Lap</button>
+<button id="csv" disabled>Export CSV</button>
+<div id="msg"></div>
+<div id="cards"></div>
+<p>
+  <label>Reference <select id="ref"></select></label>
+  <label>Smoothing <select id="smooth"><option value="1">1 s</option><option value="3" selected>3 s</option><option value="10">10 s</option></select></label>
+  <span id="time"></span>
+</p>
+<canvas id="chart"></canvas>
+<table id="stats"></table>
+
+<script>
+const $ = id => document.getElementById(id);
+const COLORS = ['#4cc9f0','#f72585','#b5e853','#ffb703','#b388ff','#ff7043'];
+const sources = [];          // {name,color,buf,power,cad,bal,seen,lastCrank}
+let rows = [], recording = false, lap = 1, wakeLock = null;
+
+// Bluetooth Cycling Power Measurement (0x2A63)
+function parseCPS(dv) {
+  const f = dv.getUint16(0, true);
+  const out = { power: dv.getInt16(2, true) };
+  let o = 4;
+  if (f & 0x01) { out.bal = dv.getUint8(o) / 2; o += 1; }
+  if (f & 0x04) o += 2;                       // accumulated torque
+  if (f & 0x10) o += 6;                       // wheel revolutions
+  if (f & 0x20) out.crank = { revs: dv.getUint16(o, true), t: dv.getUint16(o + 2, true) };
+  return out;
+}
+// Fitness Machine Indoor Bike Data (0x2AD2), for trainers without the power service
+function parseFTMS(dv) {
+  const f = dv.getUint16(0, true);
+  const out = {};
+  let o = 2;
+  if (!(f & 0x01)) o += 2;                    // speed
+  if (f & 0x02) o += 2;
+  if (f & 0x04) { out.cad = dv.getUint16(o, true) / 2; o += 2; }
+  if (f & 0x08) o += 2;
+  if (f & 0x10) o += 3;
+  if (f & 0x20) o += 2;
+  if (f & 0x40) out.power = dv.getInt16(o, true);
+  return out;
+}
+
+function addSource(name) {
+  const s = { name, color: COLORS[sources.length % COLORS.length], buf: [], power: null, cad: null, bal: null, seen: 0, crankAt: 0 };
+  sources.push(s);
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.style.borderTopColor = s.color;
+  card.innerHTML = '<input><b>--</b><span></span>';
+  const input = card.querySelector('input');
+  input.value = name;
+  input.oninput = () => { s.name = input.value; refOptions(); stats(); };
+  s.el = card;
+  $('cards').append(card);
+  refOptions();
+  $('rec').disabled = false;
+  return s;
+}
+function refOptions() {
+  const sel = $('ref').value || '0';
+  $('ref').replaceChildren(...sources.map((s, i) => new Option(s.name, i)));
+  $('ref').value = sel;
+}
+
+function receive(s, d) {
+  const now = Date.now();
+  if (d.power !== undefined) { s.buf.push(d.power); s.seen = now; }
+  if (d.cad !== undefined) s.cad = d.cad;
+  if (d.bal !== undefined) s.bal = d.bal;
+  if (d.crank) {
+    const p = s.lastCrank;
+    if (p) {
+      const revs = (d.crank.revs - p.revs + 65536) % 65536;
+      const t = ((d.crank.t - p.t + 65536) % 65536) / 1024;
+      if (revs && t) { s.cad = revs * 60 / t; s.crankAt = now; }
+      else if (now - s.crankAt > 3000) s.cad = 0;
+    }
+    s.lastCrank = d.crank;
+  }
+}
+
+async function subscribe(device, target) {
+  const server = await device.gatt.connect();
+  let ch, parse;
+  try {
+    ch = await (await server.getPrimaryService('cycling_power')).getCharacteristic('cycling_power_measurement');
+    parse = parseCPS;
+  } catch {
+    ch = await (await server.getPrimaryService('fitness_machine')).getCharacteristic(0x2AD2);
+    parse = parseFTMS;
+  }
+  // assigned, not added, so a reconnect can't stack duplicate listeners
+  ch.oncharacteristicvaluechanged = e => target() && receive(target(), parse(e.target.value));
+  await ch.startNotifications();
+}
+
+$('add').onclick = async () => {
+  if (!navigator.bluetooth) return $('msg').textContent = 'No Web Bluetooth here. Use Chrome or Edge on desktop or Android (Bluefy on iOS), over https, localhost or a local file.';
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: ['cycling_power'] }, { services: ['fitness_machine'] }],
+      optionalServices: ['cycling_power', 'fitness_machine']
+    });
+    $('msg').textContent = 'Connecting to ' + device.name + '...';
+    let s;
+    await subscribe(device, () => s);
+    s = addSource(device.name || 'Power meter');
+    device.addEventListener('gattserverdisconnected', async () => {
+      $('msg').textContent = s.name + ' disconnected, retrying...';
+      for (let i = 0; i < 20; i++) {
+        await new Promise(r => setTimeout(r, 3000));
+        try { s.lastCrank = null; await subscribe(device, () => s); $('msg').textContent = ''; return; } catch {}
+      }
+      $('msg').textContent = s.name + ' lost.';
+    });
+    $('msg').textContent = '';
+  } catch (e) { $('msg').textContent = e.message; }
+};
+
+$('demo').onclick = () => {
+  $('demo').disabled = true;
+  [['Demo trainer', 1], ['Demo pedals', 1.03], ['Demo crank', 1.05]].forEach(([name, k]) => {
+    const s = addSource(name);
+    setInterval(() => receive(s, { power: Math.round((220 + 60 * Math.sin(Date.now() / 15000)) * k + Math.random() * 10), cad: 90 }), 500);
+  });
+};
+
+$('rec').onclick = async () => {
+  recording = !recording;
+  if (recording) {
+    rows = []; lap = 1;
+    try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+  } else wakeLock?.release();
+  $('rec').textContent = recording ? 'Stop' : 'Record';
+  $('lap').disabled = !recording;
+  $('add').disabled = recording;
+  $('csv').disabled = recording || !rows.length;
+};
+$('lap').onclick = () => lap++;
+
+// 1 Hz sample: mean of the readings received in that second
+setInterval(() => {
+  const now = Date.now();
+  const sample = sources.map(s => {
+    if (s.buf.length) s.power = s.buf.reduce((a, b) => a + b) / s.buf.length;
+    else if (now - s.seen > 3000) s.power = s.cad = s.bal = null;
+    s.buf = [];
+    s.el.querySelector('b').textContent = s.power === null ? '--' : Math.round(s.power) + ' W';
+    s.el.querySelector('span').textContent =
+      (s.cad === null ? '' : Math.round(s.cad) + ' rpm ') + (s.bal === null ? '' : ' bal ' + s.bal + '%');
+    return { p: s.power, c: s.cad, b: s.bal };
+  });
+  if (recording) {
+    rows.push({ t: now, lap, v: sample });
+    $('time').textContent = new Date(rows.length * 1000).toISOString().slice(11, 19) + '  lap ' + lap;
+  }
+  draw(); stats();
+}, 1000);
+
+function draw() {
+  const c = $('chart'), w = c.width = c.clientWidth, h = c.height = c.clientHeight, g = c.getContext('2d');
+  const n = +$('smooth').value, view = rows.slice(-600);
+  const lines = sources.map((_, i) => view.map((_, x) => {
+    const vals = view.slice(Math.max(0, x - n + 1), x + 1).map(r => r.v[i]?.p).filter(p => p != null);
+    return view[x].v[i]?.p == null ? null : vals.reduce((a, b) => a + b) / vals.length;
+  }));
+  const all = lines.flat().filter(p => p != null);
+  if (!all.length) return;
+  const lo = Math.max(0, Math.min(...all) - 20), hi = Math.max(...all) + 20;
+  const y = p => h - (p - lo) / (hi - lo) * h;
+  g.fillStyle = '#888'; g.strokeStyle = '#2a2a2a';
+  for (let p = Math.ceil(lo / 50) * 50; p < hi; p += 50) {
+    g.beginPath(); g.moveTo(0, y(p)); g.lineTo(w, y(p)); g.stroke(); g.fillText(p + ' W', 4, y(p) - 3);
+  }
+  lines.forEach((line, i) => {
+    g.strokeStyle = sources[i].color; g.lineWidth = 1.5; g.beginPath();
+    let pen = false;
+    line.forEach((p, x) => {
+      if (p == null) return pen = false;
+      const px = x / Math.max(view.length - 1, 60) * w;
+      pen ? g.lineTo(px, y(p)) : g.moveTo(px, y(p));
+      pen = true;
+    });
+    g.stroke();
+  });
+}
+
+// Differences only use seconds where both the source and the reference have data
+function stats() {
+  const ref = +$('ref').value || 0, mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+  const table = $('stats');
+  table.innerHTML = '<tr><th>Source (by lap)</th><th>Avg W</th><th>vs ref W</th><th>vs ref %</th><th>Secs</th></tr>';
+  if (!rows.length) return;
+  const laps = [...new Set(rows.map(r => r.lap))];
+  for (const l of [null, ...(laps.length > 1 ? laps : [])]) {
+    sources.forEach((s, i) => {
+      const pairs = rows.filter(r => (l === null || r.lap === l) && r.v[i]?.p != null && r.v[ref]?.p != null);
+      if (!pairs.length) return;
+      const a = mean(pairs.map(r => r.v[i].p)), b = mean(pairs.map(r => r.v[ref].p));
+      const tr = table.insertRow();
+      [s.name + (l === null ? ' (all)' : ' (lap ' + l + ')'), Math.round(a),
+       i === ref ? 'ref' : (a - b).toFixed(1), i === ref || !b ? '' : ((a / b - 1) * 100).toFixed(1) + '%', pairs.length]
+        .forEach(v => tr.insertCell().textContent = v);
+    });
+  }
+}
+
+$('csv').onclick = () => {
+  const q = v => '"' + String(v).replace(/"/g, '""') + '"';
+  const head = ['time', 'lap', ...sources.flatMap(s => [q(s.name + ' W'), q(s.name + ' rpm'), q(s.name + ' balance')])];
+  const body = rows.map(r => [new Date(r.t).toISOString(), r.lap,
+    ...sources.flatMap((_, i) => [r.v[i]?.p, r.v[i]?.c, r.v[i]?.b].map(v => v == null ? '' : Math.round(v)))]);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([[head, ...body].map(x => x.join(',')).join('\n')], { type: 'text/csv' }));
+  a.download = 'power-compare-' + new Date().toISOString().slice(0, 19).replace(/:/g, '-') + '.csv';
+  a.click();
+};
+window.onbeforeunload = e => { if (rows.length) e.preventDefault(); };
+</script>
+</body>
+</html>
